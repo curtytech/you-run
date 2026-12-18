@@ -1,13 +1,695 @@
 <!DOCTYPE html>
-<html lang="">
-  <head>
-    <meta charset="UTF-8">
-    <link rel="icon" href="/favicon.ico">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Vite App</title>
-  </head>
-  <body>
-    <div id="app"></div>
-    <script type="module" src="/src/main.ts"></script>
-  </body>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101412">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="You Run — acompanhe sua corrida em tempo real.">
+  <title>You Run — Corra no seu ritmo</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <script src="https://unpkg.com/vue@3.5.13/dist/vue.global.prod.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://html2canvas.hertzen.com/dist/html2canvas.min.js"></script>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    * { -webkit-tap-highlight-color: transparent; }
+    body { margin: 0; min-height: 100vh; background: #101412; color: #f3f5f2; }
+    button { touch-action: manipulation; }
+    .safe-bottom { padding-bottom: max(1.5rem, env(safe-area-inset-bottom)); }
+    .grid-texture {
+      background-image: linear-gradient(rgba(190, 255, 0, .035) 1px, transparent 1px), linear-gradient(90deg, rgba(190, 255, 0, .035) 1px, transparent 1px);
+      background-size: 34px 34px;
+      mask-image: linear-gradient(to bottom, black, transparent 85%);
+    }
+    .share-card { background: #171d19; }
+    .leaflet-container { background: #202821; font: inherit; }
+    .leaflet-control-attribution { font-size: 9px !important; }
+    .leaflet-control-attribution a { color: #25352a !important; }
+    .map-pin { width: 20px; height: 20px; border: 3px solid white; border-radius: 9999px; box-shadow: 0 2px 9px #0008; }
+    .map-pin.start { background: #beff00; }
+    .map-pin.end { background: #ff6b45; }
+    .fade-enter-active, .fade-leave-active { transition: opacity .2s ease, transform .2s ease; }
+    .fade-enter-from, .fade-leave-to { opacity: 0; transform: translateY(8px); }
+    @media (min-width: 640px) { .share-card { width: 520px; } }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="min-h-screen flex items-center justify-center text-lime-300">Carregando You Run…</div>
+  </div>
+
+  <script>
+    const { createApp, ref, computed, watch, onMounted, onUnmounted, nextTick } = Vue;
+
+    const application = {
+      setup() {
+        const STORAGE_KEY = "you-run-session-v1";
+        const session = ref({
+          status: "ready",
+          simulated: false,
+          distanceKm: 0,
+          elapsedMs: 0,
+          activeSince: null,
+          segments: []
+        });
+        const now = ref(Date.now());
+        const gpsStatus = ref("idle");
+        const gpsMessage = ref("GPS aguardando início");
+        const toastMessage = ref("");
+        const showFinishModal = ref(false);
+        const busy = ref(false);
+        const mapElement = ref(null);
+        const shareCard = ref(null);
+        let watchId = null;
+        let clockTimer = null;
+        let simulationTimer = null;
+        let toastTimer = null;
+        let map = null;
+        let mapLayers = [];
+        let simulationIndex = 0;
+
+        const isRunning = computed(() => session.value.status === "running");
+        const elapsedMs = computed(() => {
+          const current = session.value.status === "running" && session.value.activeSince
+            ? Math.max(0, now.value - session.value.activeSince)
+            : 0;
+          return session.value.elapsedMs + current;
+        });
+        const elapsedSeconds = computed(() => Math.floor(elapsedMs.value / 1000));
+        const averageSpeed = computed(() => elapsedSeconds.value > 0
+          ? session.value.distanceKm / (elapsedSeconds.value / 3600)
+          : 0);
+        const averagePace = computed(() => formatPace(elapsedSeconds.value, session.value.distanceKm));
+        const currentSpeed = computed(() => {
+          if (!isRunning.value) return 0;
+          const points = currentSegmentPoints();
+          if (points.length < 2) return 0;
+          const last = points[points.length - 1];
+          const previous = points[points.length - 2];
+          const age = now.value - last.timestamp;
+          if (age > 12000) return 0;
+          const seconds = (last.timestamp - previous.timestamp) / 1000;
+          if (seconds <= 0) return 0;
+          return haversine(previous, last) / (seconds / 3600);
+        });
+        const currentPace = computed(() => {
+          if (session.value.distanceKm < 0.05 || currentSpeed.value <= 0) return "--:--";
+          return formatSecondsPerKm(3600 / currentSpeed.value);
+        });
+
+        function formatPace(seconds, km) {
+          if (km < 0.05 || seconds <= 0) return "--:--";
+          return formatSecondsPerKm(seconds / km);
+        }
+
+        function formatSecondsPerKm(seconds) {
+          if (!Number.isFinite(seconds) || seconds <= 0) return "--:--";
+          const rounded = Math.round(seconds);
+          return `${Math.floor(rounded / 60)}:${String(rounded % 60).padStart(2, "0")}`;
+        }
+
+        function formatTime(totalSeconds) {
+          const hours = Math.floor(totalSeconds / 3600);
+          const minutes = Math.floor((totalSeconds % 3600) / 60);
+          const seconds = totalSeconds % 60;
+          return [hours, minutes, seconds].map(value => String(value).padStart(2, "0")).join(":");
+        }
+
+        function currentSegmentPoints() {
+          const segments = session.value.segments;
+          return segments.length ? segments[segments.length - 1] : [];
+        }
+
+        function haversine(a, b) {
+          const radius = 6371000;
+          const toRadians = value => value * Math.PI / 180;
+          const latitudeDelta = toRadians(b.lat - a.lat);
+          const longitudeDelta = toRadians(b.lon - a.lon);
+          const value = Math.sin(latitudeDelta / 2) ** 2
+            + Math.cos(toRadians(a.lat)) * Math.cos(toRadians(b.lat))
+            * Math.sin(longitudeDelta / 2) ** 2;
+          return radius * 2 * Math.atan2(Math.sqrt(value), Math.sqrt(1 - value));
+        }
+
+        function notify(message) {
+          toastMessage.value = message;
+          window.clearTimeout(toastTimer);
+          toastTimer = window.setTimeout(() => { toastMessage.value = ""; }, 4200);
+        }
+
+        function persistSession() {
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(session.value));
+          } catch (error) {
+            console.error("Não foi possível salvar a corrida localmente.", error);
+            notify("Não foi possível salvar a corrida neste dispositivo.");
+          }
+        }
+
+        watch(session, persistSession, { deep: true });
+
+        function clearTracking() {
+          if (watchId !== null && navigator.geolocation) {
+            navigator.geolocation.clearWatch(watchId);
+            watchId = null;
+          }
+          if (simulationTimer !== null) {
+            window.clearInterval(simulationTimer);
+            simulationTimer = null;
+          }
+        }
+
+        function beginRealTracking() {
+          if (!navigator.geolocation) {
+            gpsStatus.value = "error";
+            gpsMessage.value = "Geolocalização não disponível";
+            notify("Este navegador não oferece suporte ao GPS.");
+            return;
+          }
+          gpsStatus.value = "searching";
+          gpsMessage.value = "Buscando sinal GPS…";
+          watchId = navigator.geolocation.watchPosition(
+            position => {
+              gpsStatus.value = "ready";
+              gpsMessage.value = "Sinal GPS ativo";
+              acceptPosition({
+                lat: position.coords.latitude,
+                lon: position.coords.longitude,
+                accuracy: position.coords.accuracy,
+                timestamp: position.timestamp || Date.now()
+              });
+            },
+            error => {
+              gpsStatus.value = "error";
+              gpsMessage.value = error.code === 1 ? "Permissão de GPS negada" : "Sinal GPS indisponível";
+              notify(error.code === 1
+                ? "Permita o acesso à localização para registrar a corrida."
+                : "Não foi possível obter uma posição GPS. Verifique o sinal e tente novamente.");
+            },
+            { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 }
+          );
+        }
+
+        function acceptPosition(point) {
+          if (session.value.status !== "running" || point.accuracy > 25) return;
+          if (!session.value.segments.length) session.value.segments.push([]);
+          const segment = currentSegmentPoints();
+          const previous = segment[segment.length - 1];
+          if (previous) {
+            const distance = haversine(previous, point);
+            const seconds = (point.timestamp - previous.timestamp) / 1000;
+            if (distance < 2 || seconds <= 0 || distance / seconds * 3.6 > 35) return;
+            session.value.distanceKm += distance / 1000;
+          }
+          segment.push(point);
+        }
+
+        function startRun(simulated) {
+          clearTracking();
+          simulationIndex = 0;
+          const startTime = Date.now();
+          session.value = {
+            status: "running",
+            simulated: Boolean(simulated),
+            distanceKm: 0,
+            elapsedMs: 0,
+            activeSince: startTime,
+            segments: [[]]
+          };
+          if (simulated) {
+            gpsStatus.value = "ready";
+            gpsMessage.value = "Modo de teste ativo";
+            acceptPosition({ lat: -23.55052, lon: -46.63331, accuracy: 5, timestamp: startTime });
+            simulationTimer = window.setInterval(() => {
+              simulationIndex += 1;
+              const angle = simulationIndex * 5 / 62;
+              const timestamp = Date.now();
+              acceptPosition({
+                lat: -23.55052 + Math.sin(angle) * 0.00055,
+                lon: -46.63331 + (Math.cos(angle) - 1) * 0.00055,
+                accuracy: 5,
+                timestamp
+              });
+            }, 2000);
+          } else {
+            beginRealTracking();
+          }
+        }
+
+        function pauseRun() {
+          if (!isRunning.value) return;
+          session.value.elapsedMs += Math.max(0, Date.now() - session.value.activeSince);
+          session.value.activeSince = null;
+          session.value.status = "paused";
+          clearTracking();
+          gpsMessage.value = session.value.simulated ? "Modo de teste pausado" : "Corrida pausada";
+        }
+
+        function resumeRun() {
+          if (session.value.status !== "paused") return;
+          session.value.status = "running";
+          session.value.activeSince = Date.now();
+          session.value.segments.push([]);
+          if (session.value.simulated) {
+            gpsMessage.value = "Modo de teste ativo";
+            simulationTimer = window.setInterval(() => {
+              simulationIndex += 1;
+              const angle = simulationIndex * 5 / 62;
+              acceptPosition({
+                lat: -23.55052 + Math.sin(angle) * 0.00055,
+                lon: -46.63331 + (Math.cos(angle) - 1) * 0.00055,
+                accuracy: 5,
+                timestamp: Date.now()
+              });
+            }, 2000);
+          } else {
+            beginRealTracking();
+          }
+        }
+
+        function finishRun() {
+          if (!isRunning.value && session.value.status !== "paused") return;
+          if (isRunning.value) {
+            session.value.elapsedMs += Math.max(0, Date.now() - session.value.activeSince);
+            session.value.activeSince = null;
+          }
+          session.value.status = "finished";
+          clearTracking();
+          showFinishModal.value = false;
+          gpsMessage.value = "Corrida finalizada";
+          persistSession();
+          nextTick(renderMap);
+        }
+
+        function cancelFinish() {
+          showFinishModal.value = false;
+        }
+
+        function newRun() {
+          clearTracking();
+          if (map) {
+            map.remove();
+            map = null;
+            mapLayers = [];
+          }
+          try {
+            localStorage.removeItem(STORAGE_KEY);
+          } catch (error) {
+            console.error("Não foi possível limpar a sessão local.", error);
+            notify("Não foi possível limpar a sessão salva.");
+          }
+          session.value = {
+            status: "ready",
+            simulated: false,
+            distanceKm: 0,
+            elapsedMs: 0,
+            activeSince: null,
+            segments: []
+          };
+          gpsStatus.value = "idle";
+          gpsMessage.value = "GPS aguardando início";
+        }
+
+        function renderMap() {
+          if (!mapElement.value || session.value.status !== "finished" || !window.L) return;
+          if (!map) {
+            map = L.map(mapElement.value, { zoomControl: true, scrollWheelZoom: false });
+            L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+              attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+              maxZoom: 19,
+              crossOrigin: true
+            }).addTo(map);
+          } else {
+            mapLayers.forEach(layer => map.removeLayer(layer));
+            mapLayers = [];
+          }
+          const segments = session.value.segments.filter(segment => segment.length);
+          const allPoints = segments.flat();
+          if (!allPoints.length) {
+            map.setView([-23.55052, -46.63331], 13);
+            map.invalidateSize();
+            return;
+          }
+          segments.forEach(segment => {
+            if (segment.length > 1) {
+              const line = L.polyline(segment.map(point => [point.lat, point.lon]), {
+                color: "#baff00", weight: 5, opacity: 0.95, lineCap: "round", lineJoin: "round"
+              }).addTo(map);
+              mapLayers.push(line);
+            }
+          });
+          const start = allPoints[0];
+          const end = allPoints[allPoints.length - 1];
+          const startMarker = L.marker([start.lat, start.lon], {
+            icon: L.divIcon({ className: "", html: '<div class="map-pin start"></div>', iconSize: [20, 20], iconAnchor: [10, 10] })
+          }).addTo(map).bindTooltip("Início");
+          const endMarker = L.marker([end.lat, end.lon], {
+            icon: L.divIcon({ className: "", html: '<div class="map-pin end"></div>', iconSize: [20, 20], iconAnchor: [10, 10] })
+          }).addTo(map).bindTooltip("Fim");
+          mapLayers.push(startMarker, endMarker);
+          const bounds = L.latLngBounds(allPoints.map(point => [point.lat, point.lon]));
+          if (bounds.isValid() && allPoints.length > 1) map.fitBounds(bounds, { padding: [28, 28], maxZoom: 16 });
+          else map.setView([start.lat, start.lon], 16);
+          window.setTimeout(() => map && map.invalidateSize(), 100);
+        }
+
+        const calories = computed(() => Math.round(session.value.distanceKm * 65));
+        const runDate = computed(() => new Intl.DateTimeFormat("pt-BR", {
+          day: "2-digit", month: "long", year: "numeric"
+        }).format(new Date()));
+        const distanceDisplay = computed(() => session.value.distanceKm.toFixed(2));
+        const gpsIndicatorClass = computed(() => ({
+          "bg-gray-500": gpsStatus.value === "idle",
+          "bg-amber-400 animate-pulse": gpsStatus.value === "searching",
+          "bg-lime-300": gpsStatus.value === "ready",
+          "bg-red-400": gpsStatus.value === "error"
+        }));
+
+        async function createImage() {
+          if (!shareCard.value || !window.html2canvas) {
+            notify("Não foi possível carregar a ferramenta de exportação. Verifique sua conexão.");
+            throw new Error("html2canvas ou card indisponível.");
+          }
+          if (document.fonts && document.fonts.ready) await document.fonts.ready;
+          await new Promise(resolve => window.setTimeout(resolve, 900));
+          try {
+            const canvas = await html2canvas(shareCard.value, {
+              scale: 2,
+              useCORS: true,
+              allowTaint: false,
+              backgroundColor: "#171d19",
+              logging: false
+            });
+            return await new Promise((resolve, reject) => {
+              canvas.toBlob(blob => blob
+                ? resolve(blob)
+                : reject(new Error("O navegador não conseguiu gerar a imagem.")), "image/png");
+            });
+          } catch (error) {
+            console.error("Falha ao exportar o card da corrida.", error);
+            notify("Falha ao gerar a imagem. Confira sua conexão e tente novamente.");
+            throw error;
+          }
+        }
+
+        function downloadBlob(blob, filename) {
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = filename;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+
+        function shareText() {
+          return `Minha corrida com YOU RUN: ${distanceDisplay.value} km em ${formatTime(elapsedSeconds.value)} | Pace ${averagePace.value}/km | ${averageSpeed.value.toFixed(1)} km/h.`;
+        }
+
+        async function shareTo(network) {
+          if (busy.value) return;
+          busy.value = true;
+          try {
+            if (network === "instagram" || (navigator.share && typeof navigator.canShare === "function")) {
+              const blob = await createImage();
+              const file = new File([blob], "you-run-corrida.png", { type: "image/png" });
+              if (navigator.share && navigator.canShare({ files: [file] })) {
+                await navigator.share({ files: [file], title: "Minha corrida — You Run", text: shareText() });
+                return;
+              }
+              if (network === "instagram") {
+                downloadBlob(blob, "you-run-corrida.png");
+                notify("Foto salva! Publique sua corrida nos Stories ou no Feed do Instagram.");
+                return;
+              }
+            }
+            if (network === "whatsapp") {
+              window.open(`https://wa.me/?text=${encodeURIComponent(shareText())}`, "_blank", "noopener,noreferrer");
+            } else if (network === "facebook") {
+              window.open(`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(location.href)}`, "_blank", "noopener,noreferrer");
+            }
+          } catch (error) {
+            if (error && error.name === "AbortError") return;
+            console.error("Falha ao compartilhar a corrida.", error);
+            notify("Não foi possível compartilhar agora. Tente novamente.");
+          } finally {
+            busy.value = false;
+          }
+        }
+
+        async function exportImage() {
+          if (busy.value) return;
+          busy.value = true;
+          try {
+            const blob = await createImage();
+            downloadBlob(blob, "you-run-corrida.png");
+            notify("Sua foto da corrida foi salva.");
+          } catch (error) {
+            console.error("Falha ao exportar a corrida.", error);
+          } finally {
+            busy.value = false;
+          }
+        }
+
+        onMounted(() => {
+          clockTimer = window.setInterval(() => { now.value = Date.now(); }, 1000);
+          try {
+            const saved = localStorage.getItem(STORAGE_KEY);
+            if (saved) {
+              const restored = JSON.parse(saved);
+              if (restored && ["ready", "running", "paused", "finished"].includes(restored.status)
+                && Array.isArray(restored.segments)) {
+                session.value = restored;
+                if (restored.status === "running") {
+                  if (restored.simulated) {
+                    gpsStatus.value = "ready";
+                    gpsMessage.value = "Modo de teste ativo";
+                    simulationIndex = Math.max(0, ...restored.segments.flat().map((_, index) => index));
+                    simulationTimer = window.setInterval(() => {
+                      simulationIndex += 1;
+                      const angle = simulationIndex * 5 / 62;
+                      acceptPosition({
+                        lat: -23.55052 + Math.sin(angle) * 0.00055,
+                        lon: -46.63331 + (Math.cos(angle) - 1) * 0.00055,
+                        accuracy: 5,
+                        timestamp: Date.now()
+                      });
+                    }, 2000);
+                  } else {
+                    beginRealTracking();
+                  }
+                } else if (restored.status === "paused") {
+                  gpsMessage.value = restored.simulated ? "Modo de teste pausado" : "Corrida pausada";
+                } else if (restored.status === "finished") {
+                  gpsMessage.value = "Corrida finalizada";
+                  nextTick(renderMap);
+                }
+              }
+            }
+          } catch (error) {
+            console.error("Não foi possível restaurar a corrida salva.", error);
+            notify("A sessão salva não pôde ser recuperada.");
+          }
+        });
+
+        onUnmounted(() => {
+          clearTracking();
+          window.clearInterval(clockTimer);
+          window.clearTimeout(toastTimer);
+          if (map) map.remove();
+        });
+
+        return {
+          session, isRunning, elapsedSeconds, averageSpeed, averagePace, currentSpeed, currentPace,
+          gpsStatus, gpsMessage, gpsIndicatorClass, toastMessage, showFinishModal, busy,
+          mapElement, shareCard, calories, runDate, distanceDisplay, formatTime,
+          startRun, pauseRun, resumeRun, finishRun, cancelFinish, newRun, exportImage, shareTo
+        };
+      }
+    };
+  </script>
+
+  <template id="app-template">
+    <main class="relative min-h-screen overflow-hidden">
+      <div class="grid-texture pointer-events-none absolute inset-0"></div>
+      <div class="relative mx-auto flex min-h-screen w-full max-w-3xl flex-col px-5 pb-8 pt-6 sm:px-8">
+        <header class="flex items-center justify-between">
+          <a href="#" class="inline-flex items-center gap-2.5" aria-label="You Run — início">
+            <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-lime-300 text-[#101412]">
+              <svg viewBox="0 0 24 24" class="h-6 w-6" fill="none" aria-hidden="true">
+                <path d="M5 16.5 9.2 7l2.5 5.3 2-3.8 5.3 8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+            <span class="text-lg font-black tracking-[.12em]">YOU <span class="text-lime-300">RUN</span></span>
+          </a>
+          <div class="rounded-full border border-white/10 px-3 py-1 text-[10px] font-bold uppercase tracking-[.18em] text-gray-400">Run tracker</div>
+        </header>
+
+        <section v-if="session.status === 'ready'" class="flex flex-1 flex-col items-center justify-center py-12 text-center">
+          <div class="mb-9 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[.04] px-4 py-2 text-sm text-gray-300">
+            <span class="h-2 w-2 rounded-full" :class="gpsIndicatorClass"></span>{{ gpsMessage }}
+          </div>
+          <div class="mb-8 relative">
+            <div class="absolute -inset-8 rounded-full bg-lime-300/10 blur-3xl"></div>
+            <div class="relative flex h-48 w-48 items-center justify-center rounded-full border border-lime-300/20 bg-lime-300/[.06] sm:h-56 sm:w-56">
+              <div class="flex h-36 w-36 items-center justify-center rounded-full border border-lime-300/30 bg-lime-300 text-[#101412] shadow-[0_0_70px_rgba(190,255,0,.2)] sm:h-44 sm:w-44">
+                <button @click="startRun(false)" class="h-full w-full rounded-full text-xl font-black tracking-[.16em] focus-visible:outline focus-visible:outline-4 focus-visible:outline-white">CORRER</button>
+              </div>
+            </div>
+          </div>
+          <h1 class="text-3xl font-black tracking-tight sm:text-4xl">Seu próximo passo<br><span class="text-lime-300">começa agora.</span></h1>
+          <p class="mt-4 max-w-sm text-sm leading-6 text-gray-400">Acompanhe seu ritmo, explore seus limites e guarde cada conquista.</p>
+          <button @click="startRun(true)" class="mt-10 rounded-full border border-white/10 px-4 py-2.5 text-xs font-semibold text-gray-400 transition hover:border-lime-300/50 hover:text-lime-200">Simular Corrida <span class="text-gray-600">(Modo Teste)</span></button>
+          <p class="mt-3 text-[11px] text-gray-600">Permita o acesso à localização para registrar uma corrida real.</p>
+        </section>
+
+        <section v-else-if="session.status === 'running' || session.status === 'paused'" class="flex flex-1 flex-col py-8">
+          <div class="flex items-center justify-between">
+            <div>
+              <p class="text-xs font-bold uppercase tracking-[.2em] text-lime-300">{{ session.status === 'paused' ? 'Corrida pausada' : 'Corrida em andamento' }}</p>
+              <h1 class="mt-1 text-2xl font-black">Mantenha o ritmo.</h1>
+            </div>
+            <div class="flex items-center gap-2 rounded-full bg-white/[.05] px-3 py-2 text-xs text-gray-300">
+              <span class="h-2 w-2 rounded-full" :class="gpsIndicatorClass"></span>
+              {{ session.simulated ? 'TESTE' : gpsStatus === 'ready' ? 'GPS ATIVO' : gpsStatus === 'error' ? 'GPS' : 'BUSCANDO' }}
+            </div>
+          </div>
+
+          <div class="mt-8 rounded-3xl border border-white/[.08] bg-[#171d19] p-5 sm:p-8">
+            <div class="border-b border-white/[.08] pb-6">
+              <div class="text-xs font-bold uppercase tracking-[.2em] text-gray-500">Distância</div>
+              <div class="mt-1 flex items-baseline gap-2">
+                <span class="text-6xl font-black tracking-tight text-lime-300 tabular-nums sm:text-7xl">{{ distanceDisplay }}</span>
+                <span class="text-lg font-bold text-gray-400">km</span>
+              </div>
+            </div>
+            <div class="mt-6">
+              <div class="text-xs font-bold uppercase tracking-[.2em] text-gray-500">Tempo</div>
+              <div class="mt-1 font-mono text-4xl font-bold tracking-wider tabular-nums sm:text-5xl">{{ formatTime(elapsedSeconds) }}</div>
+            </div>
+            <div class="mt-7 grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div class="rounded-2xl bg-white/[.04] p-4">
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Pace médio</div>
+                <div class="mt-2 text-xl font-extrabold tabular-nums">{{ averagePace }}<span class="ml-1 text-xs font-semibold text-gray-500">/km</span></div>
+              </div>
+              <div class="rounded-2xl bg-white/[.04] p-4">
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Pace atual</div>
+                <div class="mt-2 text-xl font-extrabold tabular-nums">{{ currentPace }}<span class="ml-1 text-xs font-semibold text-gray-500">/km</span></div>
+              </div>
+              <div class="rounded-2xl bg-white/[.04] p-4">
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Vel. atual</div>
+                <div class="mt-2 text-xl font-extrabold tabular-nums">{{ currentSpeed.toFixed(1) }}<span class="ml-1 text-xs font-semibold text-gray-500">km/h</span></div>
+              </div>
+              <div class="rounded-2xl bg-white/[.04] p-4">
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Vel. média</div>
+                <div class="mt-2 text-xl font-extrabold tabular-nums">{{ averageSpeed.toFixed(1) }}<span class="ml-1 text-xs font-semibold text-gray-500">km/h</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mt-auto grid grid-cols-2 gap-3 pt-6">
+            <button v-if="session.status === 'running'" @click="pauseRun" class="flex min-h-16 items-center justify-center gap-2 rounded-2xl border border-white/10 bg-white/[.06] text-base font-bold transition active:scale-[.98]">
+              <svg viewBox="0 0 24 24" class="h-5 w-5" fill="currentColor" aria-hidden="true"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg> Pausar
+            </button>
+            <button v-else @click="resumeRun" class="flex min-h-16 items-center justify-center gap-2 rounded-2xl bg-lime-300 text-base font-black text-[#101412] transition active:scale-[.98]">
+              <svg viewBox="0 0 24 24" class="h-5 w-5" fill="currentColor" aria-hidden="true"><path d="m8 5 12 7-12 7z"/></svg> Retomar
+            </button>
+            <button @click="showFinishModal = true" class="min-h-16 rounded-2xl border border-red-400/30 bg-red-400/[.08] text-base font-bold text-red-300 transition hover:bg-red-400/[.14] active:scale-[.98]">Finalizar</button>
+          </div>
+          <p class="mt-4 text-center text-xs text-gray-600">{{ gpsMessage }}</p>
+        </section>
+
+        <section v-else class="flex flex-1 flex-col items-center py-7">
+          <div class="mb-5 text-center">
+            <p class="text-xs font-bold uppercase tracking-[.22em] text-lime-300">Corrida concluída</p>
+            <h1 class="mt-1 text-3xl font-black">Mandou muito bem!</h1>
+          </div>
+
+          <article ref="shareCard" class="share-card w-full overflow-hidden rounded-3xl border border-white/10 shadow-2xl">
+            <div class="flex items-center justify-between px-5 pb-4 pt-5 sm:px-7 sm:pt-7">
+              <div class="flex items-center gap-2.5">
+                <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-lime-300 text-[#101412]">
+                  <svg viewBox="0 0 24 24" class="h-6 w-6" fill="none" aria-hidden="true"><path d="M5 16.5 9.2 7l2.5 5.3 2-3.8 5.3 8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </span>
+                <div class="text-sm font-black tracking-[.14em]">YOU <span class="text-lime-300">RUN</span></div>
+              </div>
+              <div class="text-right text-[10px] font-semibold uppercase tracking-wider text-gray-400">{{ runDate }}</div>
+            </div>
+            <div ref="mapElement" class="h-56 w-full sm:h-64" aria-label="Mapa do trajeto da corrida"></div>
+            <div class="grid grid-cols-2 gap-y-5 px-5 py-5 sm:grid-cols-4 sm:px-7">
+              <div>
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Distância</div>
+                <div class="mt-1 text-2xl font-black tabular-nums text-lime-300">{{ distanceDisplay }} <span class="text-xs text-gray-400">km</span></div>
+              </div>
+              <div>
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Tempo</div>
+                <div class="mt-1 text-xl font-extrabold tabular-nums">{{ formatTime(elapsedSeconds) }}</div>
+              </div>
+              <div>
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Pace médio</div>
+                <div class="mt-1 text-xl font-extrabold tabular-nums">{{ averagePace }}<span class="ml-1 text-xs text-gray-500">/km</span></div>
+              </div>
+              <div>
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Velocidade média</div>
+                <div class="mt-1 text-xl font-extrabold tabular-nums">{{ averageSpeed.toFixed(1) }}<span class="ml-1 text-xs text-gray-500">km/h</span></div>
+              </div>
+              <div class="col-span-2 border-t border-white/[.08] pt-3 sm:col-span-4">
+                <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Calorias estimadas</div>
+                <div class="mt-1 text-lg font-bold">{{ calories }} <span class="text-xs font-medium text-gray-400">kcal</span></div>
+              </div>
+            </div>
+            <div class="flex items-center justify-between border-t border-white/[.08] px-5 py-3 text-[9px] font-bold uppercase tracking-[.2em] text-gray-500 sm:px-7">
+              <span>Uma corrida de cada vez.</span><span class="text-lime-300">YOU RUN • {{ runDate }}</span>
+            </div>
+          </article>
+
+          <div class="mt-5 grid w-full grid-cols-2 gap-3 sm:grid-cols-4">
+            <button @click="exportImage" :disabled="busy" class="col-span-2 flex min-h-12 items-center justify-center gap-2 rounded-xl bg-lime-300 text-sm font-black text-[#101412] transition hover:bg-lime-200 disabled:opacity-60 sm:col-span-1">
+              <svg viewBox="0 0 24 24" class="h-4 w-4" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 17v3h14v-3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg> Exportar Foto
+            </button>
+            <button @click="shareTo('instagram')" :disabled="busy" class="min-h-12 rounded-xl border border-white/10 bg-white/[.05] text-xs font-bold transition hover:border-lime-300/50 disabled:opacity-60">Instagram</button>
+            <button @click="shareTo('facebook')" :disabled="busy" class="min-h-12 rounded-xl border border-white/10 bg-white/[.05] text-xs font-bold transition hover:border-lime-300/50 disabled:opacity-60">Facebook</button>
+            <button @click="shareTo('whatsapp')" :disabled="busy" class="col-span-2 min-h-12 rounded-xl border border-white/10 bg-white/[.05] text-xs font-bold transition hover:border-lime-300/50 disabled:opacity-60 sm:col-span-1">WhatsApp</button>
+          </div>
+          <button @click="newRun" class="mt-4 min-h-12 w-full rounded-xl border border-white/10 text-sm font-bold text-gray-300 transition hover:bg-white/[.05]">Nova Corrida</button>
+        </section>
+
+        <footer v-if="session.status === 'ready'" class="pb-2 text-center text-[10px] font-medium tracking-wide text-gray-600">FEITO PARA IR MAIS LONGE</footer>
+      </div>
+
+      <Transition name="fade">
+        <div v-if="showFinishModal" class="fixed inset-0 z-[1000] flex items-center justify-center bg-black/75 p-5 backdrop-blur-sm" @click.self="cancelFinish">
+          <div class="w-full max-w-sm rounded-3xl border border-white/10 bg-[#171d19] p-6 shadow-2xl">
+            <div class="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-red-400/10 text-red-300">
+              <svg viewBox="0 0 24 24" class="h-6 w-6" fill="none" aria-hidden="true"><path d="M12 8v5m0 3h.01M10.3 3.8 2.7 17a2 2 0 0 0 1.7 3h15.2a2 2 0 0 0 1.7-3L13.7 3.8a2 2 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <h2 class="text-xl font-black">Finalizar corrida?</h2>
+            <p class="mt-2 text-sm leading-6 text-gray-400">Seu progresso será salvo no resumo. Você não poderá continuar esta atividade depois.</p>
+            <div class="mt-6 grid grid-cols-2 gap-3">
+              <button @click="cancelFinish" class="min-h-12 rounded-xl border border-white/10 text-sm font-bold">Continuar</button>
+              <button @click="finishRun" class="min-h-12 rounded-xl bg-red-400 text-sm font-black text-[#20100d]">Finalizar</button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+
+      <Transition name="fade">
+        <div v-if="toastMessage" role="status" class="fixed bottom-6 left-1/2 z-[1100] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-2xl border border-white/10 bg-[#242b26] px-5 py-3 text-center text-sm font-medium shadow-2xl">{{ toastMessage }}</div>
+      </Transition>
+    </main>
+  </template>
+
+  <script>
+    window.addEventListener("DOMContentLoaded", () => {
+      const host = document.getElementById("app");
+      host.innerHTML = document.getElementById("app-template").innerHTML;
+      Vue.createApp(application).mount(host);
+    });
+  </script>
+</body>
 </html>
