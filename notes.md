@@ -101,3 +101,4 @@ Regras Técnicas Obrigatórias:
 - Configure o mapa Leaflet com `crossOrigin: true` nos tiles para evitar tela em branco na exportação com html2canvas.
 
 Entregue apenas o código HTML completo, limpo, bem organizado e pronto para abrir no navegador.
+
