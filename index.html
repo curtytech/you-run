@@ -26,15 +26,26 @@
       mask-image: linear-gradient(to bottom, black, transparent 85%);
     }
     .share-card { background: #171d19; }
-    .leaflet-container { background: #202821; font: inherit; }
-    .leaflet-control-attribution { font-size: 9px !important; }
-    .leaflet-control-attribution a { color: #25352a !important; }
-    .map-pin { width: 20px; height: 20px; border: 3px solid white; border-radius: 9999px; box-shadow: 0 2px 9px #0008; }
+    .leaflet-container { background: #151b17; font: inherit; }
+    .leaflet-tile { filter: invert(1) hue-rotate(180deg) saturate(.45) brightness(.86); }
+    .leaflet-control-attribution { font-size: 9px !important; background: rgba(15, 20, 17, .78) !important; color: #a4aca5 !important; }
+    .leaflet-control-attribution a { color: #d3e2d5 !important; }
+    .leaflet-bar { border: 1px solid rgba(255,255,255,.12) !important; box-shadow: 0 4px 16px #0006 !important; }
+    .leaflet-bar a, .leaflet-bar a:hover { background: #171d19 !important; color: #f3f5f2 !important; border-bottom-color: rgba(255,255,255,.12) !important; }
+    .route-map { position: relative; height: 320px; overflow: hidden; isolation: isolate; background: #151b17; }
+    .route-map > [aria-label="Mapa do trajeto da corrida"] { position: absolute; inset: 0; }
+    .route-map::after { position: absolute; z-index: 400; inset: 0; content: ""; pointer-events: none; background: linear-gradient(180deg, rgba(10,15,12,.5), transparent 28%, transparent 76%, rgba(10,15,12,.18)); }
+    .route-map-label { position: absolute; z-index: 500; top: 16px; left: 16px; display: inline-flex; align-items: center; gap: 8px; border: 1px solid rgba(255,255,255,.14); border-radius: 999px; background: rgba(16,20,18,.82); padding: 8px 12px; color: #f3f5f2; font-size: 10px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; backdrop-filter: blur(12px); }
+    .route-map-label::before { width: 7px; height: 7px; border-radius: 50%; background: #beff00; content: ""; box-shadow: 0 0 10px #beff00aa; }
+    .route-empty { position: absolute; z-index: 500; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; color: #d3d9d4; font-size: 13px; font-weight: 600; pointer-events: none; }
+    .route-legend { display: flex; align-items: center; gap: 18px; border-top: 1px solid rgba(255,255,255,.07); background: #171d19; padding: 12px 20px; }
+    .route-legend-item { display: inline-flex; align-items: center; gap: 7px; color: #a0aaa2; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    .map-pin { width: 20px; height: 20px; border: 3px solid white; border-radius: 50%; box-shadow: 0 2px 9px #000b; }
     .map-pin.start { background: #beff00; }
     .map-pin.end { background: #ff6b45; }
     .fade-enter-active, .fade-leave-active { transition: opacity .2s ease, transform .2s ease; }
     .fade-enter-from, .fade-leave-to { opacity: 0; transform: translateY(8px); }
-    @media (min-width: 640px) { .share-card { width: 520px; } }
+    @media (min-width: 640px) { .share-card { width: 520px; } .route-map { height: 360px; } }
   </style>
 </head>
 <body>
@@ -317,7 +328,8 @@
         function renderMap() {
           if (!mapElement.value || session.value.status !== "finished" || !window.L) return;
           if (!map) {
-            map = L.map(mapElement.value, { zoomControl: true, scrollWheelZoom: false });
+            map = L.map(mapElement.value, { zoomControl: false, scrollWheelZoom: false });
+            L.control.zoom({ position: "topright" }).addTo(map);
             L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
               attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
               maxZoom: 19,
@@ -336,10 +348,14 @@
           }
           segments.forEach(segment => {
             if (segment.length > 1) {
-              const line = L.polyline(segment.map(point => [point.lat, point.lon]), {
-                color: "#baff00", weight: 5, opacity: 0.95, lineCap: "round", lineJoin: "round"
+              const coordinates = segment.map(point => [point.lat, point.lon]);
+              const outline = L.polyline(coordinates, {
+                color: "#101412", weight: 10, opacity: 0.9, lineCap: "round", lineJoin: "round"
               }).addTo(map);
-              mapLayers.push(line);
+              const line = L.polyline(coordinates, {
+                color: "#beff00", weight: 5, opacity: 1, lineCap: "round", lineJoin: "round"
+              }).addTo(map);
+              mapLayers.push(outline, line);
             }
           });
           const start = allPoints[0];
@@ -358,6 +374,7 @@
         }
 
         const calories = computed(() => Math.round(session.value.distanceKm * 65));
+        const hasRoute = computed(() => session.value.segments.some(segment => segment.length > 0));
         const runDate = computed(() => new Intl.DateTimeFormat("pt-BR", {
           day: "2-digit", month: "long", year: "numeric"
         }).format(new Date()));
@@ -505,7 +522,7 @@
         });
 
         return {
-          session, isRunning, elapsedSeconds, averageSpeed, averagePace, currentSpeed, currentPace,
+          session, isRunning, elapsedSeconds, averageSpeed, averagePace, currentSpeed, currentPace, hasRoute,
           gpsStatus, gpsMessage, gpsIndicatorClass, toastMessage, showFinishModal, busy,
           mapElement, shareCard, calories, runDate, distanceDisplay, formatTime,
           startRun, pauseRun, resumeRun, finishRun, cancelFinish, newRun, exportImage, shareTo
@@ -620,7 +637,16 @@
               </div>
               <div class="text-right text-[10px] font-semibold uppercase tracking-wider text-gray-400">{{ runDate }}</div>
             </div>
-            <div ref="mapElement" class="h-56 w-full sm:h-64" aria-label="Mapa do trajeto da corrida"></div>
+            <div class="route-map relative w-full overflow-hidden">
+              <div ref="mapElement" class="absolute inset-0" aria-label="Mapa do trajeto da corrida"></div>
+              <div class="route-map-label">Seu percurso</div>
+              <div v-if="!hasRoute" class="route-empty">O mapa do percurso aparecerá aqui quando houver pontos de GPS.</div>
+            </div>
+            <div class="route-legend">
+              <span class="route-legend-item"><span class="h-2.5 w-2.5 rounded-full border-2 border-white bg-lime-300"></span>Início</span>
+              <span class="route-legend-item"><span class="h-2.5 w-2.5 rounded-full border-2 border-white bg-[#ff6b45]"></span>Chegada</span>
+              <span class="ml-auto route-legend-item"><span class="h-[3px] w-5 rounded-full bg-lime-300"></span>Trajeto GPS</span>
+            </div>
             <div class="grid grid-cols-2 gap-y-5 px-5 py-5 sm:grid-cols-4 sm:px-7">
               <div>
                 <div class="text-[10px] font-bold uppercase tracking-widest text-gray-500">Distância</div>
